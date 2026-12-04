@@ -18,6 +18,9 @@ let matrixClient;
 // local variable for fast access to static data
 let fullUserId = '';
 let roomId = '';
+// true while the adapter is (re)establishing a session; prevents sync-error
+// handlers from triggering concurrent re-logins
+let sessionActive = false;
 class MatrixOrg extends utils.Adapter {
     /**
      * class for matrix adapter
@@ -85,14 +88,43 @@ class MatrixOrg extends utils.Adapter {
         }
     }
     /**
+     * (re)establishes a session: drops the stored credentials, logs in with
+     * the configured password and starts the client. Used both on first start
+     * and when a stored session turns out to be invalid (e.g. the access token
+     * was revoked/invalidated, which surfaces as M_UNKNOWN_TOKEN).
+     */
+    async doPasswordLogin() {
+        // always start clean so we never log in with an invalidated token
+        await this.setState('matrixSession.accessToken', '', true);
+        await this.setState('matrixSession.deviceId', '', true);
+        await this.setState('matrixSession.userId', '', true);
+        this.setState('info.connection', false, true);
+        matrixClient = matrix.createClient({ baseUrl: this.baseURL() });
+        matrixClient
+            .getRoomIdForAlias(this.config.roomName)
+            .then(data => this.matrixRoomIdResponse(data))
+            .catch(err => this.matrixRoomIdResponseErr(err));
+    }
+    /**
      * starts the matrix client and wires up the sync/room/member callbacks,
      * shared by the password-login path and the stored-session path
      */
     async startMatrixClient() {
         await matrixClient.startClient();
         this.log.debug('client started!');
-        // init the receive callback
-        matrixClient.once('sync', (state, prevState, res) => {
+        sessionActive = true;
+        // react to a revoked/invalidated access token at runtime. The SDK stops
+        // syncing on M_UNKNOWN_TOKEN and moves to the ERROR state carrying the
+        // error in the third argument.
+        matrixClient.on('sync', (state, prevState, res) => {
+            if (state === 'ERROR' && res?.error?.errcode === 'M_UNKNOWN_TOKEN' && sessionActive) {
+                sessionActive = false;
+                this.log.warn('Stored matrix session no longer valid (M_UNKNOWN_TOKEN), re-logging in with password.');
+                this.doPasswordLogin().catch(err => {
+                    this.log.error(err);
+                });
+                return;
+            }
             this.log.debug(`state: ${JSON.stringify(state)}`);
             this.log.debug(`prevState: ${JSON.stringify(prevState)}`);
             this.log.debug(`res: ${JSON.stringify(res)}`);
@@ -347,6 +379,7 @@ class MatrixOrg extends utils.Adapter {
             this.log.error('No server set!');
         } else {
             try {
+                sessionActive = true;
                 let baseURL = '';
                 if (this.config.serverPort === '443') {
                     baseURL = `https://${this.config.serverIp}`;
@@ -375,23 +408,14 @@ class MatrixOrg extends utils.Adapter {
                         this.log.warn(
                             `Stored session not valid anymore, falling back to password login: ${err.message || err}`,
                         );
-                        await this.setState('matrixSession.accessToken', '', true);
-                        await this.setState('matrixSession.deviceId', '', true);
-                        await this.setState('matrixSession.userId', '', true);
-                        matrixClient = matrix.createClient({ baseUrl: baseURL });
-                        matrixClient
-                            .getRoomIdForAlias(this.config.roomName)
-                            .then(data => this.matrixRoomIdResponse(data))
-                            .catch(err2 => this.matrixRoomIdResponseErr(err2));
+                        sessionActive = false;
+                        await this.doPasswordLogin();
                     }
                 } else {
-                    matrixClient = matrix.createClient({ baseUrl: baseURL });
-                    matrixClient
-                        .getRoomIdForAlias(this.config.roomName)
-                        .then(data => this.matrixRoomIdResponse(data))
-                        .catch(err => this.matrixRoomIdResponseErr(err));
+                    await this.doPasswordLogin();
                 }
             } catch (err) {
+                sessionActive = false;
                 this.log.error(err);
                 this.log.error(
                     `Server not reached! ${this.config.serverIp}:${this.config.serverPort} with room: ${
@@ -409,6 +433,7 @@ class MatrixOrg extends utils.Adapter {
      */
     onUnload(callback) {
         this.unloaded = true;
+        sessionActive = false;
         /*eslint no-unused-vars: ["error", { "caughtErrors": "none" }]*/
         try {
             if (matrixClient) {
