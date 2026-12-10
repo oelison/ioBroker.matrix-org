@@ -83,6 +83,7 @@ Join this room and try it out with your own credentials
 -->
 ### **WORK IN PROGRESS**
 * (@GermanBluefox) Added the message "help": a description of all messages for AI agents (e.g. pi-agent), and common.supportedMessages.help
+* bugfix #127 continued. Invalid token does no relogin
 
 ### 1.3.1 (2026-11-01)
 * bugfix for self send messages need to be ignored
